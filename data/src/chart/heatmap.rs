@@ -9,7 +9,13 @@ use exchange::{Timeframe, UnixMs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const CLEANUP_THRESHOLD: usize = 4800;
+pub const HEATMAP_HISTORY_BUCKETS: u32 = 8192;
+
+pub fn history_cutoff(latest: UnixMs, interval: Timeframe) -> UnixMs {
+    latest
+        .floor_to(interval)
+        .saturating_sub(u64::from(HEATMAP_HISTORY_BUCKETS) * interval.to_milliseconds())
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Config {
@@ -32,7 +38,7 @@ impl Default for Config {
 
 #[derive(Debug, Clone)]
 pub struct SettingsSnapshot {
-    pub config: Option<Config>,
+    pub config: Config,
     pub indicators: indicators::HeatmapIndicatorConfig,
 }
 

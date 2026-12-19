@@ -112,10 +112,6 @@ pub(super) struct StoredTrades {
 }
 
 impl StoredTrades {
-    pub(super) fn live_bytes(&self) -> usize {
-        self.live.bytes
-    }
-
     pub(super) fn trim_live_history(&mut self, total: &mut usize, limit: usize) {
         let target = self
             .live
@@ -163,15 +159,22 @@ struct LiveTradeBuffer {
 
 impl LiveTradeBuffer {
     fn push(&mut self, batch: LiveBatch) {
-        let limit = if self.heatmap { 16 << 20 } else { 1 << 20 };
-        let cutoff = batch
-            .rows
-            .last()
-            .filter(|_| self.heatmap)
-            .map(|t| t.time.saturating_sub(super::depth::HORIZON_MS));
         self.bytes += batch.bytes();
         self.batches.push_back(batch);
-        self.trim(limit, cutoff);
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        if self.heatmap {
+            let cutoff = self
+                .batches
+                .back()
+                .and_then(|b| b.rows.last())
+                .map(|t| t.time.saturating_sub(super::HEATMAP_HISTORY_MS));
+            self.trim(32 << 20, cutoff);
+        } else {
+            self.trim(1 << 20, None);
+        }
     }
 
     fn trim(&mut self, limit: usize, cutoff: Option<UnixMs>) {
@@ -481,9 +484,14 @@ fn subtract_span(spans: &mut Vec<(UnixMs, UnixMs)>, from: UnixMs, to: UnixMs) {
 }
 
 impl TickerStore {
-    pub fn set_heatmap_tickers(&mut self, tickers: FxHashSet<TickerInfo>) {
+    pub fn set_heatmap_trades(&mut self, mut tickers: FxHashSet<TickerInfo>) {
         for (ticker, entry) in &mut self.entries {
-            entry.trades.live.heatmap = tickers.contains(ticker);
+            let live = &mut entry.trades.live;
+            let heatmap = tickers.remove(ticker);
+            if live.heatmap != heatmap {
+                live.heatmap = heatmap;
+                live.prune();
+            }
         }
         for ticker in tickers {
             self.entries.entry(ticker).or_default().trades.live.heatmap = true;
