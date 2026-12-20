@@ -84,7 +84,13 @@ pub struct DepthUpdate {
     pub best_bid: Option<Price>,
     pub best_ask: Option<Price>,
     pub discontinuity: bool,
-    end: usize,
+    end: ChangeOffsets,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ChangeOffsets {
+    bids: u32,
+    asks: u32,
 }
 
 // A signed change opens a new quantity run and ends the previous one at this update.
@@ -93,13 +99,13 @@ pub struct DepthUpdate {
 struct RunChange {
     price: Price,
     delta: Qty,
-    bid: bool,
 }
 
 #[derive(Debug, Default, Clone)]
 struct Chunk {
     updates: Vec<DepthUpdate>,
-    changes: Vec<RunChange>,
+    bids: Vec<RunChange>,
+    asks: Vec<RunChange>,
 }
 
 impl Chunk {
@@ -109,37 +115,65 @@ impl Chunk {
 
     fn bytes(&self) -> usize {
         self.updates.capacity() * size_of::<DepthUpdate>()
-            + self.changes.capacity() * size_of::<RunChange>()
+            + (self.bids.capacity() + self.asks.capacity()) * size_of::<RunChange>()
     }
 
-    fn side(&mut self, old: Option<&BTreeMap<Price, Qty>>, new: &BTreeMap<Price, Qty>, bid: bool) {
-        let mut previous = old.into_iter().flatten().peekable();
-        for (&price, &qty) in new {
-            while let Some((&p, &q)) = previous.next_if(|(p, _)| **p < price) {
-                self.changes.push(RunChange {
-                    price: p,
-                    delta: Qty::ZERO - q,
-                    bid,
-                });
-            }
-            let prior = previous
-                .next_if(|(p, _)| **p == price)
-                .map_or(Qty::ZERO, |(_, q)| *q);
-            if prior != qty {
-                self.changes.push(RunChange {
-                    price,
-                    delta: qty - prior,
-                    bid,
-                });
-            }
-        }
-        for (&price, &qty) in previous {
-            self.changes.push(RunChange {
-                price,
-                delta: Qty::ZERO - qty,
-                bid,
+    fn apply(
+        &self,
+        depth: &mut Depth,
+        start: ChangeOffsets,
+        end: ChangeOffsets,
+        step: PriceStep,
+        bounds: Option<(Price, Price)>,
+    ) {
+        apply_side(
+            &mut depth.bids,
+            &self.bids[start.bids as usize..end.bids as usize],
+            true,
+            step,
+            bounds,
+        );
+        apply_side(
+            &mut depth.asks,
+            &self.asks[start.asks as usize..end.asks as usize],
+            false,
+            step,
+            bounds,
+        );
+    }
+}
+
+fn append_changes(
+    changes: &mut Vec<RunChange>,
+    old: Option<&BTreeMap<Price, Qty>>,
+    new: &BTreeMap<Price, Qty>,
+) {
+    if old.is_none() {
+        changes.reserve(new.len());
+    }
+    let mut previous = old.into_iter().flatten().peekable();
+    for (&price, &qty) in new {
+        while let Some((&p, &q)) = previous.next_if(|(p, _)| **p < price) {
+            changes.push(RunChange {
+                price: p,
+                delta: Qty::ZERO - q,
             });
         }
+        let prior = previous
+            .next_if(|(p, _)| **p == price)
+            .map_or(Qty::ZERO, |(_, q)| *q);
+        if prior != qty {
+            changes.push(RunChange {
+                price,
+                delta: qty - prior,
+            });
+        }
+    }
+    for (&price, &qty) in previous {
+        changes.push(RunChange {
+            price,
+            delta: Qty::ZERO - qty,
+        });
     }
 }
 
@@ -189,22 +223,17 @@ impl StoredDepth {
                 || self.broken
                 || time.saturating_diff(self.tail.updates[0].time) > HORIZON_MS)
         {
-            self.tail.changes.shrink_to_fit();
+            self.tail.bids.shrink_to_fit();
+            self.tail.asks.shrink_to_fit();
             self.tail.updates.shrink_to_fit();
             self.sealed_bytes += self.tail.stored_bytes();
             self.chunks
                 .push_back(Arc::new(std::mem::take(&mut self.tail)));
         }
 
-        if self.tail.updates.is_empty() {
-            self.tail
-                .changes
-                .reserve(depth.bids.len() + depth.asks.len());
-        }
-
         let prev = (!self.tail.updates.is_empty()).then_some(&self.latest);
-        self.tail.side(prev.map(|d| &d.bids), &depth.bids, true);
-        self.tail.side(prev.map(|d| &d.asks), &depth.asks, false);
+        append_changes(&mut self.tail.bids, prev.map(|d| &d.bids), &depth.bids);
+        append_changes(&mut self.tail.asks, prev.map(|d| &d.asks), &depth.asks);
 
         self.tail.updates.push(DepthUpdate {
             seq,
@@ -212,7 +241,10 @@ impl StoredDepth {
             best_bid: depth.bids.keys().next_back().copied(),
             best_ask: depth.asks.keys().next().copied(),
             discontinuity: std::mem::take(&mut self.broken),
-            end: self.tail.changes.len(),
+            end: ChangeOffsets {
+                bids: u32::try_from(self.tail.bids.len()).expect("too many bid changes in chunk"),
+                asks: u32::try_from(self.tail.asks.len()).expect("too many ask changes in chunk"),
+            },
         });
         self.latest = depth;
 
@@ -327,17 +359,31 @@ impl<'a> DepthHistoryView<'a> {
     }
 
     pub fn snapshot(self, projection: DepthProjection) -> DepthHistorySnapshot {
+        self.snapshot_window(projection, projection.start, projection.end)
+    }
+
+    pub fn snapshot_pair(
+        self,
+        grid: DepthProjection,
+        norm: DepthProjection,
+    ) -> DepthHistorySnapshot {
+        self.snapshot_window(grid, grid.start.min(norm.start), grid.end.max(norm.end))
+    }
+
+    fn snapshot_window(
+        self,
+        projection: DepthProjection,
+        start: UnixMs,
+        end: UnixMs,
+    ) -> DepthHistorySnapshot {
         let mut chunks: Vec<_> = self
             .0
             .chunks
             .iter()
-            .filter(|c| {
-                c.updates.last().unwrap().time >= projection.start
-                    && c.updates[0].time <= projection.end
-            })
+            .filter(|c| c.updates.last().unwrap().time >= start && c.updates[0].time <= end)
             .cloned()
             .collect();
-        if self.0.tail.updates[0].time <= projection.end {
+        if self.0.tail.updates[0].time <= end {
             chunks.push(Arc::new(self.0.tail.clone()));
         }
         DepthHistorySnapshot {
@@ -347,6 +393,7 @@ impl<'a> DepthHistoryView<'a> {
             watermark: self.0.last().seq,
         }
     }
+
     /// Visits the final observation in each occupied bucket in the inclusive time range.
     pub fn project(self, p: DepthProjection, mut visit: impl FnMut(DepthUpdate, &Depth)) {
         let _ = p.run(self.chunks(), |u, d| {
@@ -366,29 +413,16 @@ impl<'a> DepthHistoryView<'a> {
         high: Price,
         mut visit: impl FnMut(DepthUpdate, &Depth),
     ) {
-        let _ = p.run_windows(self.chunks(), None, Some((low, high)), |u, d, _, _| {
-            visit(u, d);
-            ControlFlow::Continue(())
-        });
-    }
-
-    /// Visit two inclusive windows with a common step and interval in one replay.
-    pub fn project_pair(
-        self,
-        grid: DepthProjection,
-        norm: DepthProjection,
-        mut render: impl FnMut(DepthUpdate, &Depth),
-        mut measure: impl FnMut(DepthUpdate, &Depth),
-    ) {
-        let _ = grid.run_windows(self.chunks(), Some(norm), None, |u, book, a, b| {
-            if a {
-                render(u, book);
-            }
-            if b {
-                measure(u, book);
-            }
-            ControlFlow::Continue(())
-        });
+        let _ = p.run_windows(
+            self.chunks(),
+            None,
+            Some((low, high)),
+            &mut ReplayState::default(),
+            |u, d, _, _| {
+                visit(u, d);
+                ControlFlow::Continue(())
+            },
+        );
     }
 
     pub fn at(self, time: UnixMs, step: PriceStep) -> Option<Depth> {
@@ -412,7 +446,7 @@ fn at<'a>(
         }
         let end = chunk.updates[chunk.updates.partition_point(|u| u.time <= time) - 1].end;
         let mut depth = Depth::default();
-        apply(&mut depth, &chunk.changes[..end], step, None);
+        chunk.apply(&mut depth, ChangeOffsets::default(), end, step, None);
         return Some(depth);
     }
     None
@@ -424,7 +458,82 @@ impl DepthCursor {
     }
 }
 
+#[derive(Default)]
+struct ReplayState {
+    chunk: usize,
+    update: usize,
+    offset: ChangeOffsets,
+    depth: Depth,
+}
+
+pub struct DepthReplay {
+    snapshot: DepthHistorySnapshot,
+    bounds: Option<(Price, Price)>,
+    state: ReplayState,
+}
+
+impl DepthReplay {
+    pub fn projection(&self) -> DepthProjection {
+        self.snapshot.projection
+    }
+
+    pub fn watermark(&self) -> u64 {
+        self.snapshot.watermark
+    }
+
+    /// A slice can yield only after a complete bucket, even across checkpoints.
+    pub fn advance(
+        &mut self,
+        mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        self.snapshot.projection.run_windows(
+            self.snapshot.chunks.iter().map(Arc::as_ref),
+            None,
+            self.bounds,
+            &mut self.state,
+            |u, book, _, _| visit(u, book),
+        )?;
+        self.state.chunk = self.snapshot.chunks.len();
+        ControlFlow::Continue(())
+    }
+}
+
 impl DepthHistorySnapshot {
+    pub fn into_replay(self, bounds: Option<(Price, Price)>) -> DepthReplay {
+        DepthReplay {
+            snapshot: self,
+            bounds,
+            state: ReplayState::default(),
+        }
+    }
+
+    /// Visit two inclusive windows with a common step and interval in one replay.
+    pub fn project_pair(
+        &self,
+        cancelled: impl Fn() -> ControlFlow<()>,
+        norm: DepthProjection,
+        bounds: Option<(Price, Price)>,
+        mut render: impl FnMut(DepthUpdate, &Depth),
+        mut measure: impl FnMut(DepthUpdate, &Depth),
+    ) -> ControlFlow<()> {
+        self.projection.run_windows(
+            self.chunks.iter().map(Arc::as_ref),
+            Some(norm),
+            bounds,
+            &mut ReplayState::default(),
+            |u, book, a, b| {
+                cancelled()?;
+                if a {
+                    render(u, book);
+                }
+                if b {
+                    measure(u, book);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+    }
+
     pub fn at(&self, time: UnixMs) -> Option<Depth> {
         if time < self.projection.start || time > self.projection.end {
             return None;
@@ -445,19 +554,15 @@ impl DepthHistorySnapshot {
     }
 }
 
-fn apply(
-    depth: &mut Depth,
+fn apply_side(
+    side: &mut BTreeMap<Price, Qty>,
     changes: &[RunChange],
+    bid: bool,
     step: PriceStep,
     bounds: Option<(Price, Price)>,
 ) {
     for c in changes {
-        let side = if c.bid {
-            &mut depth.bids
-        } else {
-            &mut depth.asks
-        };
-        let price = c.price.round_to_side_step(c.bid, step);
+        let price = c.price.round_to_side_step(bid, step);
         if bounds.is_some_and(|(lo, hi)| price < lo || price > hi) {
             continue;
         }
@@ -475,7 +580,13 @@ impl DepthProjection {
         chunks: impl Iterator<Item = &'a Chunk>,
         mut visit: impl FnMut(DepthUpdate, &Depth) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        self.run_windows(chunks, None, None, |u, d, _, _| visit(u, d))
+        self.run_windows(
+            chunks,
+            None,
+            None,
+            &mut ReplayState::default(),
+            |u, d, _, _| visit(u, d),
+        )
     }
 
     fn run_windows<'a>(
@@ -483,31 +594,39 @@ impl DepthProjection {
         chunks: impl Iterator<Item = &'a Chunk>,
         other: Option<Self>,
         bounds: Option<(Price, Price)>,
+        state: &mut ReplayState,
         mut visit: impl FnMut(DepthUpdate, &Depth, bool, bool) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         let start = other.map_or(self.start, |p| p.start.min(self.start));
         let end = other.map_or(self.end, |p| p.end.max(self.end));
 
+        let (first, resume_at) = (state.chunk, state.update);
         let mut frames = chunks
-            .filter(|c| c.updates.last().unwrap().time >= start)
-            .flat_map(|c| c.updates.iter().enumerate().map(move |(i, u)| (c, i, *u)))
-            .take_while(|(_, _, u)| u.time <= end)
+            .enumerate()
+            .skip(first)
+            .filter(|(_, c)| c.updates.last().unwrap().time >= start)
+            .flat_map(|(index, c)| {
+                let from = if index == first { resume_at } else { 0 };
+                c.updates
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .map(move |(i, u)| (index, c, i, *u))
+            })
+            .take_while(|(_, _, _, u)| u.time <= end)
             .peekable();
 
-        let mut depth = Depth::default();
-        let mut offset = 0;
         let mut broken = false;
-
-        while let Some((c, i, mut u)) = frames.next() {
+        while let Some((index, c, i, mut u)) = frames.next() {
             if i == 0 {
-                depth = Depth::default();
-                offset = 0;
+                state.depth = Depth::default();
+                state.offset = ChangeOffsets::default();
             }
             if u.time < start {
                 continue;
             }
 
-            let next = frames.peek().map(|(_, _, n)| n.time);
+            let next = frames.peek().map(|(_, _, _, n)| n.time);
             let final_in = |p: Self| {
                 u.time >= p.start
                     && u.time <= p.end
@@ -526,12 +645,17 @@ impl DepthProjection {
                 continue;
             }
 
-            apply(&mut depth, &c.changes[offset..u.end], self.step, bounds);
-            offset = u.end;
+            let offset = state.offset;
+            c.apply(&mut state.depth, offset, u.end, self.step, bounds);
+            state.offset = u.end;
             if primary {
                 u.discontinuity = std::mem::take(&mut broken);
             }
-            visit(u, &depth, primary, secondary)?;
+            if visit(u, &state.depth, primary, secondary).is_break() {
+                state.chunk = index;
+                state.update = i + 1;
+                return ControlFlow::Break(());
+            }
         }
 
         ControlFlow::Continue(())

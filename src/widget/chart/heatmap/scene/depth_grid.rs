@@ -1,5 +1,5 @@
-use crate::widget::chart::heatmap::view::{Peaks, passes_filter};
-use data::store::{DepthHistoryView, DepthProjection};
+use crate::widget::chart::heatmap::view::{NormRange, Peaks, passes_filter};
+use data::store::{DepthHistorySnapshot, DepthProjection};
 
 use exchange::adapter::MarketKind;
 use exchange::depth::Depth;
@@ -65,25 +65,25 @@ impl GridRing {
         }
     }
 
-    pub fn bids_len(&self) -> usize {
-        self.bid.len()
-    }
-
-    pub fn asks_len(&self) -> usize {
-        self.ask.len()
-    }
-
-    pub fn get_bid(&self, idx: usize) -> Option<u32> {
-        self.bid.get(idx).copied()
-    }
-
-    pub fn get_ask(&self, idx: usize) -> Option<u32> {
-        self.ask.get(idx).copied()
-    }
-
-    /// `None` if `idx` is beyond the end of either buffer.
-    pub fn get_pair(&self, idx: usize) -> Option<(u32, u32)> {
-        Some((self.get_bid(idx)?, self.get_ask(idx)?))
+    pub fn quantities_at(
+        &self,
+        bucket: i64,
+        row: i64,
+        window: &std::ops::RangeInclusive<i64>,
+    ) -> Option<(u32, u32)> {
+        if bucket < *window.start()
+            || self.tex_w == 0
+            || window.end().checked_sub(*window.start()) != Some(i64::from(self.tex_w) - 1)
+        {
+            return None;
+        }
+        let bucket = bucket.min(*window.end());
+        if !(0..i64::from(self.tex_h)).contains(&row) {
+            return None;
+        }
+        let idx = row as usize * self.tex_w as usize + self.ring_x_for_bucket(bucket) as usize;
+        let pair = (*self.bid.get(idx)?, *self.ask.get(idx)?);
+        (pair != (0, 0)).then_some(pair)
     }
 
     #[inline]
@@ -141,38 +141,74 @@ impl GridRing {
         self.gap_origin = None;
     }
 
+    pub fn resume_start(&self, latest: u64, interval: u64) -> Option<u64> {
+        let last = u64::try_from(self.last_bucket?).ok()?;
+        if self.aggr_time_ms != interval
+            || (latest / interval).checked_sub(last)? >= u64::from(self.tex_w)
+        {
+            return None;
+        }
+        last.checked_mul(interval)
+    }
+
+    pub fn begin_replay(&mut self, interval: u64, anchor: Price, steps: i64) {
+        self.ensure_layout(interval);
+        self.reset();
+        self.y_anchor = Some(anchor);
+        self.steps_per_y_bin = steps;
+    }
+
+    pub fn replay_bounds(&self, step: PriceStep, range: NormRange) -> Option<(Price, Price)> {
+        self.price_bounds(self.y_anchor?, step)
+            .map(|bounds| range.include_in(bounds))
+    }
+
+    pub fn replay_column(
+        &mut self,
+        p: DepthProjection,
+        u: data::store::DepthUpdate,
+        depth: &Depth,
+        scale: f32,
+        range: NormRange,
+    ) {
+        let rounded = u.time.floor_to(p.interval).as_u64();
+        if u.discontinuity {
+            self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
+        }
+        self.ingest_snapshot(
+            depth,
+            rounded,
+            p.step,
+            scale,
+            self.y_anchor.expect("initialized replay"),
+            self.steps_per_y_bin,
+            &range.market,
+            range.filter.quote,
+            range.filter.minimum,
+        );
+    }
+
     pub fn rebuild_from_historical(
         &mut self,
         peaks: &mut Peaks,
         norm: DepthProjection,
-        history: DepthHistoryView<'_>,
-        p: DepthProjection,
+        history: &DepthHistorySnapshot,
+        cancelled: impl Fn() -> std::ops::ControlFlow<()>,
         anchor: Price,
         steps: i64,
         scale: f32,
-        market: &MarketKind,
-        quote: bool,
-        filter: f32,
-    ) {
-        self.clear_all();
-        self.last_bucket = None;
-        self.gap_origin = None;
-        self.y_anchor = Some(anchor);
-        self.steps_per_y_bin = steps;
+        range: NormRange,
+    ) -> std::ops::ControlFlow<()> {
+        peaks.reset(range, norm);
+        let p = history.projection;
+        self.begin_replay(p.interval.to_milliseconds(), anchor, steps);
         history.project_pair(
-            p,
+            cancelled,
             norm,
-            |u, depth| {
-                let rounded = u.time.floor_to(p.interval).as_u64();
-                if u.discontinuity {
-                    self.break_coverage((rounded / p.interval.to_milliseconds()) as i64);
-                }
-                self.ingest_snapshot(
-                    depth, rounded, p.step, scale, anchor, steps, market, quote, filter,
-                );
-            },
+            self.replay_bounds(p.step, range),
+            |u, depth| self.replay_column(p, u, depth, scale, range),
             |u, d| peaks.record(u.time, d),
-        );
+        )
     }
 
     pub fn ensure_layout(&mut self, aggr_time_ms: u64) {
@@ -322,14 +358,30 @@ impl GridRing {
         }
     }
 
-    fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {
-        let delta_steps = {
-            let step_units = step_units.max(1);
-            price.saturating_sub(anchor).units.div_euclid(step_units)
-        };
+    fn price_bounds(&self, anchor: Price, step: PriceStep) -> Option<(Price, Price)> {
+        let height = i64::from(self.tex_h);
+        let steps = self.steps_per_y_bin;
+        if height == 0 || steps <= 0 || step.units <= 0 || anchor.units % step.units != 0 {
+            return None;
+        }
 
-        let steps_per_y_bin = self.steps_per_y_bin.max(1);
-        delta_steps / steps_per_y_bin
+        let half = height / 2;
+        // Division toward zero keeps another steps - 1 negative offsets in the lowest bin.
+        let min = (-half).checked_mul(steps)?.checked_sub(steps - 1)?;
+        let max = (height - half).checked_mul(steps)? - 1;
+        Some((
+            anchor.checked_add_steps(min, step)?,
+            anchor.checked_add_steps(max, step)?,
+        ))
+    }
+
+    fn price_delta_y_bins(&self, price: Price, anchor: Price, step_units: i64) -> i64 {
+        crate::widget::chart::heatmap::view::price_bin(
+            price,
+            anchor,
+            step_units,
+            self.steps_per_y_bin,
+        )
     }
 
     fn texture_y_index(half_h: i64, delta_bins: i64, tex_h: u32) -> Option<u32> {
@@ -418,9 +470,10 @@ impl GridRing {
 
     /// Time window (ms) required to fill the ring horizon ending at `latest_time_ms`.
     #[inline]
-    pub fn horizon_time_window_ms(&self, latest_time_ms: u64, aggr_time_ms: u64) -> (u64, u64) {
+    pub fn horizon_time_window_ms(latest_time_ms: u64, aggr_time_ms: u64) -> (u64, u64) {
         let aggr_time_ms = aggr_time_ms.max(1);
-        let horizon_ms = (self.tex_w.saturating_sub(1) as u64).saturating_mul(aggr_time_ms);
+        let horizon_ms = (data::chart::heatmap::HEATMAP_HISTORY_BUCKETS.saturating_sub(1) as u64)
+            .saturating_mul(aggr_time_ms);
         let oldest = latest_time_ms.saturating_sub(horizon_ms);
         (oldest, latest_time_ms)
     }
